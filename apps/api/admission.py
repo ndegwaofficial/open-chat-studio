@@ -3,24 +3,11 @@
 from dataclasses import dataclass
 from enum import StrEnum
 
+from apps.api.admission_credentials import ChatCredentialKind, CredentialContext, resolve_credential
 from apps.api.exceptions import ChatAdmissionError
-from apps.api.models import UserAPIKey
 from apps.channels.models import ChannelPlatform, ExperimentChannel, WidgetAuthLevel
 from apps.oauth.models import OAuth2AccessToken
-from apps.oauth.permissions import is_client_credentials_token
 from apps.utils.rate_limit import client_ip
-
-
-class ChatCredentialKind(StrEnum):
-    """Credential mechanisms that can reach the Chat API."""
-
-    ANONYMOUS = "anonymous"
-    EMBED_KEY = "embed_key"
-    OAUTH_CLIENT_CREDENTIALS = "oauth_client_credentials"
-    OAUTH_AUTHORIZATION_CODE = "oauth_authorization_code"
-    SESSION_TOKEN = "session_token"
-    USER_SESSION = "user_session"
-    API_KEY = "api_key"
 
 
 class ChatEntryPoint(StrEnum):
@@ -68,6 +55,7 @@ def resolve_chat_admission(
     entry_point: ChatEntryPoint,
     session=None,
     session_token_validated: bool = False,
+    validated_embed_key_channel: ExperimentChannel | None = None,
 ) -> ChatAdmission:
     """Resolve already-authenticated request attributes into one Chat API admission fact.
 
@@ -85,15 +73,16 @@ def resolve_chat_admission(
         session = getattr(request, "chat_session", None)
 
     auth = getattr(request, "auth", None)
-    authenticator = getattr(request, "successful_authenticator", None)
-    validated_oauth_token = getattr(request, "chat_oauth_token", None)
-    credential_kind, channel, principal, team = _resolve_credential(
-        request,
-        auth=auth,
-        authenticator=authenticator,
-        session=session,
-        session_token_validated=session_token_validated,
-        validated_oauth_token=validated_oauth_token,
+    credential_kind, channel, principal, team = resolve_credential(
+        CredentialContext(
+            request=request,
+            auth=auth,
+            authenticator=getattr(request, "successful_authenticator", None),
+            session=session,
+            session_token_validated=session_token_validated,
+            validated_oauth_token=getattr(request, "chat_oauth_token", None),
+            validated_embed_key_channel=validated_embed_key_channel,
+        )
     )
 
     return ChatAdmission(
@@ -108,135 +97,54 @@ def resolve_chat_admission(
     )
 
 
-def _resolve_session_token_credential(session):
-    """Resolve a session token after its caller has completed validation."""
-    if session is None:
-        raise ChatAdmissionError("Validated session-token admission requires a session")
-    return ChatCredentialKind.SESSION_TOKEN, session.experiment_channel, None, session.team
-
-
-def _resolve_credential(
+def get_chat_admission(
     request,
     *,
-    auth,
-    authenticator,
-    session,
-    session_token_validated: bool,
-    validated_oauth_token,
-) -> tuple[ChatCredentialKind, ExperimentChannel | None, object | None, object | None]:
-    """Resolve credential identity and tenancy from DRF's already-authenticated objects."""
-    if session_token_validated:
-        return _resolve_session_token_credential(session)
+    entry_point: ChatEntryPoint,
+    session=None,
+    session_token_validated: bool = False,
+    validated_embed_key_channel: ExperimentChannel | None = None,
+) -> ChatAdmission:
+    """Return the request's cached admission or resolve it once for this policy context."""
+    entry_point = ChatEntryPoint(entry_point)
+    session = session if session is not None else getattr(request, "chat_session", None)
+    session_cache_key = _session_cache_key(session)
+    cache_context = (entry_point, session_cache_key, session_token_validated, validated_embed_key_channel)
+    cached = getattr(request, "chat_admission", None)
+    if cached is not None and getattr(request, "_chat_admission_context", None) == cache_context:
+        return cached
 
-    credential_kind = getattr(authenticator, "chat_credential_kind", None)
-    if credential_kind in {ChatCredentialKind.EMBED_KEY, ChatCredentialKind.OAUTH_CLIENT_CREDENTIALS}:
-        return _resolve_marked_credential(
-            credential_kind,
-            auth=auth,
-            session=session,
-            validated_oauth_token=validated_oauth_token,
-        )
-    return _resolve_unmarked_credential(request, auth=auth, session=session)
-
-
-def _resolve_marked_credential(
-    credential_kind: ChatCredentialKind,
-    *,
-    auth,
-    session,
-    validated_oauth_token,
-) -> tuple[ChatCredentialKind, ExperimentChannel | None, object | None, object | None]:
-    """Resolve credentials identified by a Chat API authentication adapter."""
-    if credential_kind == ChatCredentialKind.EMBED_KEY:
-        return _resolve_embed_key_credential(auth)
-
-    return _resolve_marked_oauth_credential(auth, session, validated_oauth_token)
-
-
-def _resolve_embed_key_credential(auth):
-    """Resolve the Channel supplied by the validated Embed Key adapter."""
-    if not isinstance(auth, ExperimentChannel):
-        raise ChatAdmissionError("Embed Key admission has no Chat API Channel")
-    return ChatCredentialKind.EMBED_KEY, auth, None, auth.team
-
-
-def _resolve_marked_oauth_credential(auth, session, validated_oauth_token):
-    """Resolve an OAuth credential marked by the Chat API authentication adapter."""
-    if isinstance(auth, ExperimentChannel):
-        _validate_oauth_session_team(session, auth.team)
-        principal = _validated_oauth_principal(validated_oauth_token)
-        return ChatCredentialKind.OAUTH_CLIENT_CREDENTIALS, auth, principal, auth.team
-
-    if isinstance(auth, OAuth2AccessToken) and is_client_credentials_token(auth):
-        _validate_oauth_session_team(session, auth.team)
-        return (
-            ChatCredentialKind.OAUTH_CLIENT_CREDENTIALS,
-            getattr(session, "experiment_channel", None),
-            auth.application,
-            auth.team,
-        )
-
-    raise ChatAdmissionError("OAuth admission has no validated client credential")
-
-
-def _validated_oauth_principal(validated_oauth_token):
-    """Return the OAuth application for a validated client-credentials token, when present."""
-    if isinstance(validated_oauth_token, OAuth2AccessToken) and is_client_credentials_token(validated_oauth_token):
-        return validated_oauth_token.application
-    return None
-
-
-def _resolve_unmarked_credential(
-    request,
-    *,
-    auth,
-    session,
-) -> tuple[ChatCredentialKind, ExperimentChannel | None, object | None, object | None]:
-    """Resolve ordinary API, OAuth, user-session, and anonymous credentials."""
-    if isinstance(auth, OAuth2AccessToken):
-        return _resolve_unmarked_oauth_credential(auth, session)
-
-    if isinstance(auth, UserAPIKey):
-        return ChatCredentialKind.API_KEY, None, auth.user, auth.team
-
-    user = getattr(request, "user", None)
-    if user is not None and user.is_authenticated:
-        return _resolve_user_session_credential(request, user)
-
-    if auth is None:
-        return ChatCredentialKind.ANONYMOUS, None, None, None
-
-    raise ChatAdmissionError("Unsupported or ambiguous Chat API credential")
-
-
-def _resolve_unmarked_oauth_credential(auth, session):
-    """Classify an OAuth token that was not marked by a dedicated Chat adapter."""
-    _validate_oauth_session_team(session, auth.team)
-    if is_client_credentials_token(auth):
-        return (
-            ChatCredentialKind.OAUTH_CLIENT_CREDENTIALS,
-            getattr(session, "experiment_channel", None),
-            auth.application,
-            auth.team,
-        )
-    return (
-        ChatCredentialKind.OAUTH_AUTHORIZATION_CODE,
-        getattr(session, "experiment_channel", None),
-        auth.user,
-        auth.team,
+    admission = resolve_chat_admission(
+        request,
+        entry_point=entry_point,
+        session=session,
+        session_token_validated=session_token_validated,
+        validated_embed_key_channel=validated_embed_key_channel,
     )
+    request.chat_admission = admission
+    request._chat_admission_context = cache_context
+    return admission
 
 
-def _validate_oauth_session_team(session, oauth_team):
-    """Reject an OAuth request that combines a token and session from different teams."""
-    session_team = getattr(session, "team", None)
-    if session_team is not None and session_team != oauth_team:
-        raise ChatAdmissionError("OAuth credential and session belong to different teams")
+def _session_cache_key(session) -> tuple[str, object] | None:
+    """Return a stable request-local key for the session context used in admission."""
+    if session is None:
+        return None
+    if (session_pk := getattr(session, "pk", None)) is not None:
+        return "pk", session_pk
+    if (external_id := getattr(session, "external_id", None)) is not None:
+        return "external_id", external_id
+    return "object", id(session)
 
 
-def _resolve_user_session_credential(request, user):
-    """Resolve an authenticated browser user as a team-scoped Chat credential."""
-    return ChatCredentialKind.USER_SESSION, None, user, getattr(request, "team", None)
+def chat_entry_point_for_request(request) -> ChatEntryPoint:
+    """Map the resolved Chat API URL name to the admission operation family."""
+    url_name = getattr(getattr(request, "resolver_match", None), "url_name", None)
+    if url_name == "start-session":
+        return ChatEntryPoint.START_SESSION
+    if url_name == "renew-session-token":
+        return ChatEntryPoint.RENEW_SESSION_TOKEN
+    return ChatEntryPoint.CONTINUE_SESSION
 
 
 def _capabilities(entry_point: ChatEntryPoint, channel: ExperimentChannel | None) -> frozenset[ChatCapability]:
@@ -262,13 +170,15 @@ def _issues_session_token(entry_point: ChatEntryPoint, channel: ExperimentChanne
 
 
 def _session_token_policy(channel: ExperimentChannel | None) -> SessionTokenPolicy:
-    """Translate the durable Channel auth level into the session-token policy."""
+    """Translate the widget Channel auth level into the session-token policy."""
     if channel is None:
         return SessionTokenPolicy.NOT_APPLICABLE
+    level = channel.widget_auth_level
+    if level is None:
+        return SessionTokenPolicy.NOT_APPLICABLE
     return {
-        None: SessionTokenPolicy.ISSUE_AND_REQUIRE,
         WidgetAuthLevel.SESSION_TOKEN: SessionTokenPolicy.ISSUE_AND_REQUIRE,
-    }.get(channel.required_auth_level, SessionTokenPolicy.DO_NOT_ISSUE)
+    }.get(level, SessionTokenPolicy.DO_NOT_ISSUE)
 
 
 def _throttle_bucket(request, entry_point, channel, auth, session) -> tuple[str, str]:
